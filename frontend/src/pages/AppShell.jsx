@@ -1,7 +1,7 @@
 // force redeploy
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
-import { LayoutDashboard, Settings, BookOpen, FlaskConical, LogOut, TrendingUp, Activity, Layers } from "lucide-react";
+import { LayoutDashboard, Settings, BookOpen, FlaskConical, LogOut, TrendingUp, Activity, Layers, UserCircle } from "lucide-react";
 
 export default function AppShell() {
   const { user, logout } = useAuth();
@@ -51,11 +51,15 @@ export default function AppShell() {
         </nav>
 
         <div className="p-3 border-t border-[var(--line)]">
-          <div className="panel-flat p-3 mb-2">
-            <div className="text-xs text-[var(--text-mute)]">Signed in</div>
-            <div className="text-sm font-semibold truncate" data-testid="sidebar-user-name">{user?.username || user?.name || user?.email}</div>
-            <div className="text-xs text-[var(--text-dim)] truncate">{user?.email || user?.phone}</div>
-          </div>
+          <NavLink to="/account" className="panel-flat p-3 mb-2 block hover:border-[var(--accent)] transition-colors" data-testid="sidebar-account-link">
+            <div className="flex items-center gap-2">
+              <UserCircle size={15} className="text-[var(--accent)]" />
+              <div className="min-w-0">
+                <div className="text-sm font-semibold truncate" data-testid="sidebar-user-name">{user?.username || user?.name || user?.email}</div>
+                <div className="text-xs text-[var(--text-dim)] truncate">{user?.email || user?.phone}</div>
+              </div>
+            </div>
+          </NavLink>
           <button className="btn btn-ghost w-full" onClick={() => { logout(); nav("/login"); }} data-testid="logout-btn">
             <LogOut size={15} /> Logout
           </button>

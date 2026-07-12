@@ -8,6 +8,7 @@ import Backtester from "@/pages/Backtester";
 import Settings from "@/pages/Settings";
 import Journal from "@/pages/Journal";
 import PaperTrading from "@/pages/PaperTrading";
+import Account from "@/pages/Account";
 
 function Protected({ children }) {
   const { user } = useAuth();
@@ -36,6 +37,7 @@ export default function App() {
             <Route path="/journal"    element={<Journal />} />
             <Route path="/settings"   element={<Settings />} />
             <Route path="/paper"      element={<PaperTrading />} />
+            <Route path="/account"    element={<Account />} />
           </Route>
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
