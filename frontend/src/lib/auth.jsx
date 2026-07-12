@@ -51,11 +51,12 @@ export function AuthProvider({ children }) {
     return () => window.removeEventListener("auth:expired", handleExpired);
   }, [clearSession]);
 
-  const login = async (email, password) => {
+  // identifier = username / email / phone
+  const login = async (identifier, password) => {
     setLoading(true);
     try {
       const data = await apiFetch("/api/auth/login", {
-        method: "POST", body: JSON.stringify({ email, password }),
+        method: "POST", body: JSON.stringify({ identifier, password }),
       });
       localStorage.setItem("token", data.token);
       localStorage.setItem("ate_user", JSON.stringify(data.user));
@@ -64,23 +65,39 @@ export function AuthProvider({ children }) {
     } finally { setLoading(false); }
   };
 
-  const register = async (email, password, name) => {
+  // payload = { username, password, email?, phone?, name? }
+  const register = async (payload) => {
     setLoading(true);
     try {
       const data = await apiFetch("/api/auth/register", {
-        method: "POST", body: JSON.stringify({ email, password, name }),
+        method: "POST", body: JSON.stringify(payload),
       });
       localStorage.setItem("token", data.token);
       localStorage.setItem("ate_user", JSON.stringify(data.user));
       setUser(data.user);
       return data.user;
     } finally { setLoading(false); }
+  };
+
+  const changePassword = async (current_password, new_password) => {
+    return apiFetch("/api/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    });
+  };
+
+  // Refresh cached user profile from the server (e.g. after billing changes).
+  const refreshUser = async () => {
+    const r = await apiFetch("/api/auth/me");
+    localStorage.setItem("ate_user", JSON.stringify(r));
+    setUser(r);
+    return r;
   };
 
   const logout = () => clearSession();
 
   return (
-    <AuthCtx.Provider value={{ user, loading, login, register, logout }}>
+    <AuthCtx.Provider value={{ user, loading, login, register, changePassword, refreshUser, logout }}>
       {children}
     </AuthCtx.Provider>
   );

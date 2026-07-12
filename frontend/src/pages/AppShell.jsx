@@ -53,8 +53,8 @@ export default function AppShell() {
         <div className="p-3 border-t border-[var(--line)]">
           <div className="panel-flat p-3 mb-2">
             <div className="text-xs text-[var(--text-mute)]">Signed in</div>
-            <div className="text-sm font-semibold truncate" data-testid="sidebar-user-name">{user?.name || user?.email}</div>
-            <div className="text-xs text-[var(--text-dim)] truncate">{user?.email}</div>
+            <div className="text-sm font-semibold truncate" data-testid="sidebar-user-name">{user?.username || user?.name || user?.email}</div>
+            <div className="text-xs text-[var(--text-dim)] truncate">{user?.email || user?.phone}</div>
           </div>
           <button className="btn btn-ghost w-full" onClick={() => { logout(); nav("/login"); }} data-testid="logout-btn">
             <LogOut size={15} /> Logout
