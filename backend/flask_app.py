@@ -99,6 +99,11 @@ try:
 except Exception:                       # pragma: no cover
     _limiter = None
 
+try:
+    import stripe                       # billing — saved payment methods only
+except Exception:                       # pragma: no cover
+    stripe = None
+
 
 def rate_limit(spec):
     """Decorator: apply a flask-limiter rule if the library is installed,
@@ -806,6 +811,219 @@ def change_password():
     c.execute("UPDATE users SET password_hash=%s WHERE id=%s", (new_hash, g.user_id))
     conn.commit(); conn.close()
     return jsonify({"ok": True})
+
+
+# ─────────────────────────────────────────────
+# BILLING (Stripe — saved payment methods only)
+# ─────────────────────────────────────────────
+# We never see raw card data: cards are entered in Stripe Elements on the
+# client, and our server only handles Stripe tokens/ids. We persist metadata
+# only (pm id, brand, last4, expiry). This keeps us at SAQ-A PCI scope.
+# NOTE: subscription / charging logic is intentionally NOT built yet — when
+# it is, it slots in alongside these endpoints (create Price/Subscription
+# against the same stripe_customer_id).
+
+def _stripe_ready():
+    """True only when the library is installed AND a secret key is set."""
+    if stripe is None:
+        return False
+    key = os.environ.get("STRIPE_SECRET_KEY")
+    if not key:
+        return False
+    stripe.api_key = key
+    return True
+
+
+def _get_or_create_customer(conn, c, user_id):
+    c.execute("SELECT stripe_customer_id, email, username FROM users WHERE id=%s",
+              (user_id,))
+    row = c.fetchone()
+    if not row:
+        return None
+    cust_id, email, username = row
+    if cust_id:
+        return cust_id
+    cust = stripe.Customer.create(
+        email=email or None, name=username or None,
+        metadata={"user_id": user_id})
+    c.execute("UPDATE users SET stripe_customer_id=%s WHERE id=%s", (cust.id, user_id))
+    conn.commit()
+    return cust.id
+
+
+@app.route("/api/billing/setup-intent", methods=["POST", "OPTIONS"])
+@auth_required
+def billing_setup_intent():
+    if not _stripe_ready():
+        return jsonify({"error": "Billing is not configured yet."}), 503
+    conn = get_conn(); c = conn.cursor()
+    try:
+        cust = _get_or_create_customer(conn, c, g.user_id)
+        si = stripe.SetupIntent.create(customer=cust, payment_method_types=["card"])
+    finally:
+        conn.close()
+    return jsonify({"client_secret": si.client_secret})
+
+
+@app.route("/api/billing/payment-methods/confirm", methods=["POST", "OPTIONS"])
+@auth_required
+def billing_confirm_pm():
+    if not _stripe_ready():
+        return jsonify({"error": "Billing is not configured yet."}), 503
+    pm_id = (request.get_json(force=True) or {}).get("pm_id")
+    if not pm_id:
+        return jsonify({"error": "pm_id required"}), 400
+    conn = get_conn(); c = conn.cursor()
+    try:
+        cust = _get_or_create_customer(conn, c, g.user_id)
+        pm = stripe.PaymentMethod.retrieve(pm_id)
+        if pm.get("customer") != cust:
+            stripe.PaymentMethod.attach(pm_id, customer=cust)
+            pm = stripe.PaymentMethod.retrieve(pm_id)
+        card = pm.get("card") or {}
+        # already stored? idempotent no-op
+        c.execute("SELECT 1 FROM payment_methods WHERE user_id=%s AND stripe_pm_id=%s",
+                  (g.user_id, pm_id))
+        if c.fetchone():
+            return jsonify({"ok": True, "duplicate": True})
+        c.execute("SELECT COUNT(*) FROM payment_methods WHERE user_id=%s", (g.user_id,))
+        is_first = c.fetchone()[0] == 0
+        if is_first:
+            stripe.Customer.modify(
+                cust, invoice_settings={"default_payment_method": pm_id})
+        c.execute(
+            "INSERT INTO payment_methods "
+            "(id, user_id, stripe_pm_id, brand, last4, exp_month, exp_year, is_default) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            (str(uuid.uuid4()), g.user_id, pm_id, card.get("brand"),
+             card.get("last4"), card.get("exp_month"), card.get("exp_year"), is_first))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/billing/payment-methods", methods=["GET"])
+@auth_required
+def billing_list_pm():
+    # Reads stored metadata only — works even before Stripe keys are set.
+    conn = get_conn(); c = conn.cursor()
+    c.execute("SELECT id, brand, last4, exp_month, exp_year, is_default "
+              "FROM payment_methods WHERE user_id=%s "
+              "ORDER BY is_default DESC, created_at DESC", (g.user_id,))
+    rows = c.fetchall(); conn.close()
+    return jsonify({"payment_methods": [
+        {"id": r[0], "brand": r[1], "last4": r[2], "exp_month": r[3],
+         "exp_year": r[4], "is_default": r[5]} for r in rows]})
+
+
+@app.route("/api/billing/payment-methods/<pm_row_id>/default",
+           methods=["POST", "OPTIONS"])
+@auth_required
+def billing_set_default(pm_row_id):
+    conn = get_conn(); c = conn.cursor()
+    try:
+        c.execute("SELECT stripe_pm_id FROM payment_methods WHERE id=%s AND user_id=%s",
+                  (pm_row_id, g.user_id))
+        row = c.fetchone()
+        if not row:
+            return jsonify({"error": "Not found"}), 404
+        c.execute("UPDATE payment_methods SET is_default=FALSE WHERE user_id=%s",
+                  (g.user_id,))
+        c.execute("UPDATE payment_methods SET is_default=TRUE WHERE id=%s", (pm_row_id,))
+        if _stripe_ready():
+            try:
+                c.execute("SELECT stripe_customer_id FROM users WHERE id=%s", (g.user_id,))
+                cust = c.fetchone()[0]
+                if cust:
+                    stripe.Customer.modify(
+                        cust, invoice_settings={"default_payment_method": row[0]})
+            except Exception:
+                pass
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/billing/payment-methods/<pm_row_id>", methods=["DELETE", "OPTIONS"])
+@auth_required
+def billing_delete_pm(pm_row_id):
+    conn = get_conn(); c = conn.cursor()
+    try:
+        c.execute("SELECT stripe_pm_id, is_default FROM payment_methods "
+                  "WHERE id=%s AND user_id=%s", (pm_row_id, g.user_id))
+        row = c.fetchone()
+        if not row:
+            return jsonify({"error": "Not found"}), 404
+        stripe_pm_id, was_default = row
+        if _stripe_ready():
+            try:
+                stripe.PaymentMethod.detach(stripe_pm_id)
+            except Exception:
+                pass  # already detached / unknown — deletion is still fine
+        c.execute("DELETE FROM payment_methods WHERE id=%s AND user_id=%s",
+                  (pm_row_id, g.user_id))
+        if was_default:
+            # promote the next-oldest method to default
+            c.execute("SELECT id, stripe_pm_id FROM payment_methods "
+                      "WHERE user_id=%s ORDER BY created_at ASC LIMIT 1", (g.user_id,))
+            nxt = c.fetchone()
+            if nxt:
+                c.execute("UPDATE payment_methods SET is_default=TRUE WHERE id=%s",
+                          (nxt[0],))
+                if _stripe_ready():
+                    try:
+                        c.execute("SELECT stripe_customer_id FROM users WHERE id=%s",
+                                  (g.user_id,))
+                        cust = c.fetchone()[0]
+                        if cust:
+                            stripe.Customer.modify(
+                                cust,
+                                invoice_settings={"default_payment_method": nxt[1]})
+                    except Exception:
+                        pass
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/billing/webhook", methods=["POST"])
+def billing_webhook():
+    """Stripe webhook. Signature-verified; unsigned/forged calls are rejected.
+    Idempotent — replays are harmless."""
+    secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
+    if stripe is None or not secret:
+        return jsonify({"error": "not configured"}), 503
+    payload = request.get_data()
+    sig = request.headers.get("Stripe-Signature", "")
+    try:
+        event = stripe.Webhook.construct_event(payload, sig, secret)
+    except Exception:
+        return jsonify({"error": "invalid signature"}), 400
+
+    etype = event.get("type")
+    obj = (event.get("data") or {}).get("object") or {}
+    conn = get_conn(); c = conn.cursor()
+    try:
+        if etype == "payment_method.detached":
+            pm_id = obj.get("id")
+            if pm_id:
+                c.execute("DELETE FROM payment_methods WHERE stripe_pm_id=%s", (pm_id,))
+        elif etype == "customer.deleted":
+            cust_id = obj.get("id")
+            if cust_id:
+                c.execute("SELECT id FROM users WHERE stripe_customer_id=%s", (cust_id,))
+                u = c.fetchone()
+                if u:
+                    c.execute("DELETE FROM payment_methods WHERE user_id=%s", (u[0],))
+                    c.execute("UPDATE users SET stripe_customer_id=NULL WHERE id=%s",
+                              (u[0],))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"received": True})
 
 
 # ─────────────────────────────────────────────
