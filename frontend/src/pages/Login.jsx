@@ -101,6 +101,9 @@ export default function Login({ mode = "login" }) {
               <>New here? <Link to="/register" className="text-[var(--accent)] font-semibold" data-testid="auth-toggle-link">Create an account</Link></>
             )}
           </div>
+          <div className="mt-4 text-center">
+            <Link to="/welcome" className="text-xs text-[var(--text-mute)] hover:text-[var(--text-dim)]" data-testid="auth-back-link">← Back to home</Link>
+          </div>
         </div>
       </div>
     </div>

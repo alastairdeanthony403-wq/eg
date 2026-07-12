@@ -1,5 +1,6 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
+import Welcome from "@/pages/Welcome";
 import Login from "@/pages/Login";
 import AppShell from "@/pages/AppShell";
 import Dashboard from "@/pages/Dashboard";
@@ -10,7 +11,7 @@ import PaperTrading from "@/pages/PaperTrading";
 
 function Protected({ children }) {
   const { user } = useAuth();
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <Navigate to="/welcome" replace />;
   return children;
 }
 
@@ -25,6 +26,7 @@ export default function App() {
     <AuthProvider>
       <BrowserRouter>
         <Routes>
+          <Route path="/welcome"  element={<PublicOnly><Welcome /></PublicOnly>} />
           <Route path="/login"    element={<PublicOnly><Login mode="login" /></PublicOnly>} />
           <Route path="/register" element={<PublicOnly><Login mode="register" /></PublicOnly>} />
           <Route element={<Protected><AppShell /></Protected>}>
