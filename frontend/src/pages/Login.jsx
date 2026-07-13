@@ -1,34 +1,8 @@
 import { Link, useNavigate } from "react-router-dom";
 import { useMemo, useState } from "react";
 import { useAuth } from "@/lib/auth";
+import { scorePassword } from "@/lib/password";
 import { TrendingUp, Sparkles } from "lucide-react";
-
-// Tiny, honest password strength read — length + variety, plus a nudge away
-// from the most common passwords. Not a security control (the server enforces
-// the real rules); just user feedback.
-const COMMON = new Set([
-  "password", "password1", "password123", "12345678", "123456789",
-  "qwerty123", "iloveyou1", "trustno1", "passw0rd", "welcome123",
-]);
-function scorePassword(pw) {
-  if (!pw) return { pct: 0, label: "", color: "var(--text-mute)" };
-  if (COMMON.has(pw.toLowerCase()))
-    return { pct: 20, label: "Too common", color: "var(--sell)" };
-  let s = 0;
-  if (pw.length >= 8) s++;
-  if (pw.length >= 12) s++;
-  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) s++;
-  if (/\d/.test(pw)) s++;
-  if (/[^A-Za-z0-9]/.test(pw)) s++;
-  const tiers = [
-    { pct: 20, label: "Very weak", color: "var(--sell)" },
-    { pct: 40, label: "Weak", color: "var(--warn)" },
-    { pct: 60, label: "Okay", color: "var(--warn)" },
-    { pct: 80, label: "Good", color: "var(--accent-2)" },
-    { pct: 100, label: "Strong", color: "var(--accent)" },
-  ];
-  return tiers[Math.min(s, 5) - 1] || tiers[0];
-}
 
 export default function Login({ mode = "login" }) {
   const isReg = mode === "register";
@@ -166,7 +140,12 @@ export default function Login({ mode = "login" }) {
                     placeholder="quant_alex" />
                 </div>
                 <div>
-                  <label className="text-xs text-[var(--text-mute)] mb-1 block">Password</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs text-[var(--text-mute)]">Password</label>
+                    <Link to="/forgot-password" className="text-xs text-[var(--accent)] hover:underline" data-testid="forgot-password-link">
+                      Forgot password?
+                    </Link>
+                  </div>
                   <input className="input" type="password" data-testid="auth-password-input" required
                     autoComplete="current-password"
                     value={form.password} onChange={set("password")}
