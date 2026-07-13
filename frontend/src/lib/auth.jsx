@@ -86,6 +86,21 @@ export function AuthProvider({ children }) {
     });
   };
 
+  // Public (no auth) — always resolves to a generic message from the server.
+  const forgotPassword = async (identifier) => {
+    return apiFetch("/api/auth/password/forgot", {
+      method: "POST",
+      body: JSON.stringify({ identifier }),
+    });
+  };
+
+  const resetPassword = async (token, new_password) => {
+    return apiFetch("/api/auth/password/reset", {
+      method: "POST",
+      body: JSON.stringify({ token, new_password }),
+    });
+  };
+
   // Refresh cached user profile from the server (e.g. after billing changes).
   const refreshUser = async () => {
     const r = await apiFetch("/api/auth/me");
@@ -97,7 +112,7 @@ export function AuthProvider({ children }) {
   const logout = () => clearSession();
 
   return (
-    <AuthCtx.Provider value={{ user, loading, login, register, changePassword, refreshUser, logout }}>
+    <AuthCtx.Provider value={{ user, loading, login, register, changePassword, forgotPassword, resetPassword, refreshUser, logout }}>
       {children}
     </AuthCtx.Provider>
   );

@@ -89,6 +89,12 @@ export default function Account() {
             </div>
           </div>
         </div>
+        {!user?.email && (
+          <div className="mt-4 flex items-start gap-2 text-xs text-[var(--warn)]" data-testid="no-email-hint">
+            <Mail size={13} className="mt-0.5 shrink-0" />
+            <span>Add an email to your account so you can recover it if you forget your password — password reset requires an email on file.</span>
+          </div>
+        )}
       </div>
 
       <ChangePassword />

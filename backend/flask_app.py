@@ -38,6 +38,9 @@ import random
 import jwt as pyjwt
 import bcrypt
 import json
+import hashlib
+import secrets
+import logging
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -413,6 +416,8 @@ def init_db():
     c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_e164 TEXT")
     c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active'")
     c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT")
+    # Session epoch: bumped on password reset to invalidate all old JWTs.
+    c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pw_version INTEGER DEFAULT 0")
     # Case-insensitive unique username; NULLs stay distinct so legacy
     # email-only accounts (username IS NULL) don't collide.
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username "
@@ -442,6 +447,18 @@ def init_db():
         is_default    BOOLEAN NOT NULL DEFAULT FALSE,
         created_at    TIMESTAMPTZ DEFAULT NOW()
     )""")
+
+    # ── Password reset tokens (store only a SHA-256 hash, never the raw token) ─
+    c.execute("""CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT NOT NULL,
+        token_hash  TEXT NOT NULL,
+        expires_at  TIMESTAMPTZ NOT NULL,
+        used        BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at  TIMESTAMPTZ DEFAULT NOW()
+    )""")
+    c.execute("CREATE INDEX IF NOT EXISTS idx_prt_token_hash "
+              "ON password_reset_tokens (token_hash)")
 
     conn.commit()
     conn.close()
@@ -496,9 +513,13 @@ def now_str():
 # ─────────────────────────────────────────────
 # AUTH
 # ─────────────────────────────────────────────
-def make_token(user_id, email):
+def make_token(user_id, email, pw_version=0):
+    # `pv` is the user's password/session epoch. Bumping users.pw_version
+    # (e.g. on a password reset) invalidates every token minted before it —
+    # this is how we "log out everywhere" with stateless JWTs (no server-side
+    # session store in this app).
     payload = {
-        "sub": user_id, "email": email,
+        "sub": user_id, "email": email, "pv": pw_version,
         "exp": datetime.now(timezone.utc) + timedelta(days=JWT_EXPIRY_DAYS),
         "iat": datetime.now(timezone.utc),
     }
@@ -520,6 +541,19 @@ def auth_required(f):
             g.user_email = payload.get("email")
         except Exception as e:
             return jsonify({"error": f"Invalid token: {e}"}), 401
+        # Session-epoch check: reject tokens minted before the user's current
+        # pw_version. Fail-open on DB error so a transient hiccup can't mass
+        # log-out everyone; enforce whenever we can actually read the value.
+        try:
+            conn = get_conn(); c = conn.cursor()
+            c.execute("SELECT pw_version FROM users WHERE id=%s", (g.user_id,))
+            row = c.fetchone(); conn.close()
+            if row is not None:
+                current_pv = row[0] or 0
+                if int(payload.get("pv", 0)) != int(current_pv):
+                    return jsonify({"error": "Session expired — please log in again"}), 401
+        except Exception:
+            pass
         return f(*args, **kwargs)
     return wrapper
 
@@ -703,7 +737,7 @@ def login():
     password   = data.get("password") or ""
     ip         = _client_ip()
     GENERIC    = "Invalid credentials"
-    COLS = ("SELECT id, password_hash, name, email, phone_e164, username "
+    COLS = ("SELECT id, password_hash, name, email, phone_e164, username, pw_version "
             "FROM users WHERE ")
 
     conn = get_conn(); c = conn.cursor()
@@ -748,7 +782,7 @@ def login():
     conn.close()
     email = row[3]
     return jsonify({
-        "token": make_token(user_id, email or row[5]),
+        "token": make_token(user_id, email or row[5], row[6] or 0),
         "user": {"id": user_id, "email": email, "phone": row[4],
                  "username": row[5], "name": row[2]},
     })
@@ -774,13 +808,13 @@ def me():
 def refresh_token():
     """Issue a fresh JWT token for an already-authenticated user."""
     conn = get_conn(); c = conn.cursor()
-    c.execute("SELECT id, email, name, username, phone_e164 FROM users WHERE id=%s",
-              (g.user_id,))
+    c.execute("SELECT id, email, name, username, phone_e164, pw_version "
+              "FROM users WHERE id=%s", (g.user_id,))
     row = c.fetchone(); conn.close()
     if not row:
         return jsonify({"error": "User not found"}), 404
     return jsonify({
-        "token": make_token(row[0], row[1] or row[3]),
+        "token": make_token(row[0], row[1] or row[3], row[5] or 0),
         "user": {"id": row[0], "email": row[1], "name": row[2],
                  "username": row[3], "phone": row[4]},
     })
@@ -810,6 +844,164 @@ def change_password():
     new_hash = bcrypt.hashpw(new_pw.encode(), bcrypt.gensalt()).decode()
     c.execute("UPDATE users SET password_hash=%s WHERE id=%s", (new_hash, g.user_id))
     conn.commit(); conn.close()
+    return jsonify({"ok": True})
+
+
+# ─────────────────────────────────────────────
+# PASSWORD RESET (forgot-password flow)
+# ─────────────────────────────────────────────
+_reset_log = logging.getLogger("password_reset")
+if not _reset_log.handlers:
+    logging.basicConfig(level=logging.INFO)
+
+RESET_TOKEN_TTL_MIN = 30
+
+
+def _frontend_origin():
+    return (os.environ.get("FRONTEND_ORIGIN")
+            or "https://trading-sim-frontend-lake.vercel.app").rstrip("/")
+
+
+def _hash_token(raw):
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def send_email(to, subject, html):
+    """Minimal email sender behind a stable interface.
+
+    Uses Resend when RESEND_API_KEY is set; otherwise logs the message body at
+    INFO level and returns False so the caller can continue (fully testable
+    with no provider configured). Never raises to the caller.
+    """
+    api_key = os.environ.get("RESEND_API_KEY")
+    sender = os.environ.get("EMAIL_FROM", "TAPE//RUN <onboarding@resend.dev>")
+    if not api_key:
+        _reset_log.info("[email:fallback] to=%s subject=%s\n%s", to, subject, html)
+        return False
+    try:
+        resp = requests.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {api_key}",
+                     "Content-Type": "application/json"},
+            json={"from": sender, "to": [to], "subject": subject, "html": html},
+            timeout=15,
+        )
+        if resp.status_code >= 400:
+            _reset_log.warning("[email:resend] failed %s: %s",
+                               resp.status_code, resp.text[:300])
+            return False
+        return True
+    except Exception as e:
+        _reset_log.warning("[email:resend] error: %s", e)
+        return False
+
+
+def _reset_email_html(link):
+    return (
+        '<div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;'
+        'margin:0 auto;color:#1a212a">'
+        '<h2 style="margin:0 0 12px">Reset your TAPE//RUN password</h2>'
+        '<p style="line-height:1.5">We received a request to reset your password. '
+        'Click the button below to choose a new one.</p>'
+        f'<p style="margin:24px 0"><a href="{link}" '
+        'style="background:#00c281;color:#00130b;text-decoration:none;'
+        'font-weight:600;padding:12px 20px;border-radius:8px;display:inline-block">'
+        'Reset password</a></p>'
+        f'<p style="font-size:13px;color:#5a6470">Or paste this link:<br>{link}</p>'
+        '<p style="font-size:13px;color:#5a6470">This link expires in 30 minutes. '
+        "If you didn't request this, you can safely ignore this email.</p>"
+        '</div>'
+    )
+
+
+@app.route("/api/auth/password/forgot", methods=["POST", "OPTIONS"])
+@rate_limit("3 per minute")
+def password_forgot():
+    data = request.get_json(force=True) or {}
+    identifier = (data.get("identifier") or "").strip()
+    # Generic response regardless of outcome (enumeration resistance).
+    GENERIC = {"message": "If an account with an email exists, we've sent a reset link."}
+
+    # Always do the same shape of work so timing doesn't leak account existence.
+    raw = secrets.token_urlsafe(32)
+    token_hash = _hash_token(raw)
+
+    conn = get_conn(); c = conn.cursor()
+    try:
+        row = None
+        if identifier:
+            c.execute("SELECT id, email FROM users WHERE lower(username)=lower(%s)",
+                      (identifier,))
+            row = c.fetchone()
+            if not row:
+                em, _ = _normalize_email(identifier)
+                if em:
+                    c.execute("SELECT id, email FROM users WHERE email=%s", (em,))
+                    row = c.fetchone()
+            if not row:
+                ph, _ = _normalize_phone(identifier)
+                if ph:
+                    c.execute("SELECT id, email FROM users WHERE phone_e164=%s", (ph,))
+                    row = c.fetchone()
+
+        if row and row[1]:                     # account exists AND has an email
+            user_id, email = row[0], row[1]
+            # Invalidate any previous unused tokens for this user.
+            c.execute("UPDATE password_reset_tokens SET used=TRUE "
+                      "WHERE user_id=%s AND used=FALSE", (user_id,))
+            expires = datetime.now(timezone.utc) + timedelta(minutes=RESET_TOKEN_TTL_MIN)
+            c.execute(
+                "INSERT INTO password_reset_tokens "
+                "(id, user_id, token_hash, expires_at, used) "
+                "VALUES (%s,%s,%s,%s,FALSE)",
+                (str(uuid.uuid4()), user_id, token_hash, expires))
+            conn.commit()
+            link = f"{_frontend_origin()}/reset-password?token={raw}"
+            send_email(email, "Reset your TAPE//RUN password", _reset_email_html(link))
+        # phone-only or non-existent → do nothing, same generic response
+    finally:
+        conn.close()
+    return jsonify(GENERIC), 200
+
+
+@app.route("/api/auth/password/reset", methods=["POST", "OPTIONS"])
+@rate_limit("5 per minute")
+def password_reset():
+    data   = request.get_json(force=True) or {}
+    token  = (data.get("token") or "").strip()
+    new_pw = data.get("new_password") or ""
+    INVALID = "This reset link is invalid or has expired. Request a new one."
+
+    pw_err = _password_error(new_pw)
+    if pw_err:
+        return jsonify({"error": pw_err}), 400
+    if not token:
+        return jsonify({"error": INVALID}), 400
+
+    token_hash = _hash_token(token)
+    conn = get_conn(); c = conn.cursor()
+    try:
+        c.execute(
+            "SELECT id, user_id FROM password_reset_tokens "
+            "WHERE token_hash=%s AND used=FALSE AND expires_at > NOW()",
+            (token_hash,))
+        row = c.fetchone()
+        if not row:
+            return jsonify({"error": INVALID}), 400
+        token_id, user_id = row
+        new_hash = bcrypt.hashpw(new_pw.encode(), bcrypt.gensalt()).decode()
+        # Update password, mark token used, and bump the session epoch so every
+        # existing JWT for this user is invalidated (log out everywhere).
+        c.execute("UPDATE users SET password_hash=%s, "
+                  "pw_version=COALESCE(pw_version,0)+1 WHERE id=%s",
+                  (new_hash, user_id))
+        c.execute("UPDATE password_reset_tokens SET used=TRUE WHERE id=%s", (token_id,))
+        # Belt-and-braces: kill any other outstanding tokens for this user too.
+        c.execute("UPDATE password_reset_tokens SET used=TRUE "
+                  "WHERE user_id=%s AND used=FALSE", (user_id,))
+        conn.commit()
+    finally:
+        conn.close()
     return jsonify({"ok": True})
 
 
