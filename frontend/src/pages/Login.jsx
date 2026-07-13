@@ -1,21 +1,71 @@
 import { Link, useNavigate } from "react-router-dom";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useAuth } from "@/lib/auth";
 import { TrendingUp, Sparkles } from "lucide-react";
+
+// Tiny, honest password strength read — length + variety, plus a nudge away
+// from the most common passwords. Not a security control (the server enforces
+// the real rules); just user feedback.
+const COMMON = new Set([
+  "password", "password1", "password123", "12345678", "123456789",
+  "qwerty123", "iloveyou1", "trustno1", "passw0rd", "welcome123",
+]);
+function scorePassword(pw) {
+  if (!pw) return { pct: 0, label: "", color: "var(--text-mute)" };
+  if (COMMON.has(pw.toLowerCase()))
+    return { pct: 20, label: "Too common", color: "var(--sell)" };
+  let s = 0;
+  if (pw.length >= 8) s++;
+  if (pw.length >= 12) s++;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) s++;
+  if (/\d/.test(pw)) s++;
+  if (/[^A-Za-z0-9]/.test(pw)) s++;
+  const tiers = [
+    { pct: 20, label: "Very weak", color: "var(--sell)" },
+    { pct: 40, label: "Weak", color: "var(--warn)" },
+    { pct: 60, label: "Okay", color: "var(--warn)" },
+    { pct: 80, label: "Good", color: "var(--accent-2)" },
+    { pct: 100, label: "Strong", color: "var(--accent)" },
+  ];
+  return tiers[Math.min(s, 5) - 1] || tiers[0];
+}
 
 export default function Login({ mode = "login" }) {
   const isReg = mode === "register";
   const { login, register, loading } = useAuth();
   const nav = useNavigate();
-  const [form, setForm] = useState({ email: "", password: "", name: "" });
+  const [form, setForm] = useState({
+    identifier: "",
+    username: "",
+    email: "",
+    phone: "",
+    password: "",
+  });
   const [err, setErr] = useState("");
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+
+  const strength = useMemo(() => scorePassword(form.password), [form.password]);
 
   const submit = async (e) => {
     e.preventDefault();
     setErr("");
     try {
-      if (isReg) await register(form.email, form.password, form.name);
-      else await login(form.email, form.password);
+      if (isReg) {
+        if (form.username.trim().length < 3)
+          throw new Error("Username must be at least 3 characters.");
+        if (form.password.length < 8)
+          throw new Error("Password must be at least 8 characters.");
+        if (!form.email.trim() && !form.phone.trim())
+          throw new Error("Add an email address or a phone number.");
+        await register({
+          username: form.username.trim(),
+          password: form.password,
+          email: form.email.trim() || undefined,
+          phone: form.phone.trim() || undefined,
+        });
+      } else {
+        await login(form.identifier.trim(), form.password);
+      }
       nav("/dashboard");
     } catch (e) {
       setErr(e.message || "Failed");
@@ -45,7 +95,7 @@ export default function Login({ mode = "login" }) {
           </h1>
           <p className="text-[var(--text-dim)] text-base leading-relaxed max-w-md mb-8">
             Smart-money signals across BTC, ETH, BNB, SOL — with explainable confidence,
-            a real backtester, and a journal that learns from every trade.
+            a real backtester, and a journal that sharpens your process on every trade.
           </p>
           <div className="grid grid-cols-3 gap-4 max-w-md">
             {[
@@ -69,26 +119,61 @@ export default function Login({ mode = "login" }) {
           </div>
           <h2 className="text-2xl font-bold mb-6">{isReg ? "Start trading smarter" : "Sign in to your terminal"}</h2>
           <form onSubmit={submit} className="space-y-4">
-            {isReg && (
-              <div>
-                <label className="text-xs text-[var(--text-mute)] mb-1 block">Name</label>
-                <input className="input" data-testid="auth-name-input"
-                  value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  placeholder="Alex"/>
-              </div>
+            {isReg ? (
+              <>
+                <div>
+                  <label className="text-xs text-[var(--text-mute)] mb-1 block">Username</label>
+                  <input className="input" data-testid="auth-username-input" required
+                    autoComplete="username"
+                    value={form.username} onChange={set("username")}
+                    placeholder="quant_alex" />
+                </div>
+                <div>
+                  <label className="text-xs text-[var(--text-mute)] mb-1 block">Email <span className="text-[var(--text-mute)]">(email or phone required)</span></label>
+                  <input className="input" type="email" data-testid="auth-email-input"
+                    autoComplete="email"
+                    value={form.email} onChange={set("email")}
+                    placeholder="you@firm.com" />
+                </div>
+                <div>
+                  <label className="text-xs text-[var(--text-mute)] mb-1 block">Phone <span className="text-[var(--text-mute)]">(UK numbers e.g. 07…)</span></label>
+                  <input className="input" type="tel" data-testid="auth-phone-input"
+                    autoComplete="tel"
+                    value={form.phone} onChange={set("phone")}
+                    placeholder="07911 123456" />
+                </div>
+                <div>
+                  <label className="text-xs text-[var(--text-mute)] mb-1 block">Password</label>
+                  <input className="input" type="password" data-testid="auth-password-input" required
+                    autoComplete="new-password"
+                    value={form.password} onChange={set("password")}
+                    placeholder="min 8 characters" />
+                  {form.password && (
+                    <div className="mt-2" data-testid="auth-strength">
+                      <div className="meter"><span style={{ width: `${strength.pct}%`, background: strength.color }} /></div>
+                      <div className="text-[11px] mt-1" style={{ color: strength.color }}>{strength.label}</div>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <label className="text-xs text-[var(--text-mute)] mb-1 block">Username, email or phone</label>
+                  <input className="input" data-testid="auth-identifier-input" required
+                    autoComplete="username"
+                    value={form.identifier} onChange={set("identifier")}
+                    placeholder="quant_alex" />
+                </div>
+                <div>
+                  <label className="text-xs text-[var(--text-mute)] mb-1 block">Password</label>
+                  <input className="input" type="password" data-testid="auth-password-input" required
+                    autoComplete="current-password"
+                    value={form.password} onChange={set("password")}
+                    placeholder="••••••••" />
+                </div>
+              </>
             )}
-            <div>
-              <label className="text-xs text-[var(--text-mute)] mb-1 block">Email</label>
-              <input className="input" type="email" data-testid="auth-email-input" required
-                value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })}
-                placeholder="you@firm.com"/>
-            </div>
-            <div>
-              <label className="text-xs text-[var(--text-mute)] mb-1 block">Password</label>
-              <input className="input" type="password" data-testid="auth-password-input" required
-                value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })}
-                placeholder={isReg ? "min 6 characters" : "••••••••"}/>
-            </div>
             {err && <div className="text-sm text-[var(--sell)]" data-testid="auth-error">{err}</div>}
             <button className="btn btn-primary w-full" disabled={loading} data-testid="auth-submit-btn">
               {loading ? "..." : isReg ? "Create account" : "Sign in"}
@@ -100,6 +185,9 @@ export default function Login({ mode = "login" }) {
             ) : (
               <>New here? <Link to="/register" className="text-[var(--accent)] font-semibold" data-testid="auth-toggle-link">Create an account</Link></>
             )}
+          </div>
+          <div className="mt-4 text-center">
+            <Link to="/welcome" className="text-xs text-[var(--text-mute)] hover:text-[var(--text-dim)]" data-testid="auth-back-link">← Back to home</Link>
           </div>
         </div>
       </div>

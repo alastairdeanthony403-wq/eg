@@ -1,5 +1,6 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/lib/auth";
+import Welcome from "@/pages/Welcome";
 import Login from "@/pages/Login";
 import AppShell from "@/pages/AppShell";
 import Dashboard from "@/pages/Dashboard";
@@ -7,10 +8,11 @@ import Backtester from "@/pages/Backtester";
 import Settings from "@/pages/Settings";
 import Journal from "@/pages/Journal";
 import PaperTrading from "@/pages/PaperTrading";
+import Account from "@/pages/Account";
 
 function Protected({ children }) {
   const { user } = useAuth();
-  if (!user) return <Navigate to="/login" replace />;
+  if (!user) return <Navigate to="/welcome" replace />;
   return children;
 }
 
@@ -25,6 +27,7 @@ export default function App() {
     <AuthProvider>
       <BrowserRouter>
         <Routes>
+          <Route path="/welcome"  element={<PublicOnly><Welcome /></PublicOnly>} />
           <Route path="/login"    element={<PublicOnly><Login mode="login" /></PublicOnly>} />
           <Route path="/register" element={<PublicOnly><Login mode="register" /></PublicOnly>} />
           <Route element={<Protected><AppShell /></Protected>}>
@@ -34,6 +37,7 @@ export default function App() {
             <Route path="/journal"    element={<Journal />} />
             <Route path="/settings"   element={<Settings />} />
             <Route path="/paper"      element={<PaperTrading />} />
+            <Route path="/account"    element={<Account />} />
           </Route>
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>

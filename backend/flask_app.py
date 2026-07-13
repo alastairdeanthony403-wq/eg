@@ -69,6 +69,60 @@ CORS(app, resources={r"/api/*": {"origins": "*"}}, supports_credentials=True)
 
 
 # ─────────────────────────────────────────────
+# OPTIONAL AUTH DEPENDENCIES (graceful if absent)
+# ─────────────────────────────────────────────
+# These power stronger identifier handling and rate limiting. The app must
+# still boot if a dependency is missing (e.g. a minimal dev environment),
+# so every use is guarded.
+try:
+    import phonenumbers
+except Exception:                       # pragma: no cover
+    phonenumbers = None
+
+try:
+    from email_validator import validate_email, EmailNotValidError
+except Exception:                       # pragma: no cover
+    validate_email = None
+
+    class EmailNotValidError(Exception):
+        pass
+
+try:
+    from flask_limiter import Limiter
+    from flask_limiter.util import get_remote_address
+    _limiter = Limiter(
+        key_func=get_remote_address,
+        app=app,
+        default_limits=[],
+        storage_uri="memory://",        # single-worker dyno — in-memory is fine
+    )
+except Exception:                       # pragma: no cover
+    _limiter = None
+
+try:
+    import stripe                       # billing — saved payment methods only
+except Exception:                       # pragma: no cover
+    stripe = None
+
+
+def rate_limit(spec):
+    """Decorator: apply a flask-limiter rule if the library is installed,
+    otherwise a no-op so the route still works."""
+    def deco(f):
+        if _limiter is not None:
+            return _limiter.limit(spec)(f)
+        return f
+    return deco
+
+
+@app.errorhandler(429)
+def _ratelimit_handler(e):
+    return jsonify({
+        "error": "Too many attempts. Please wait a minute and try again."
+    }), 429
+
+
+# ─────────────────────────────────────────────
 # SYMBOLS & MARKETS
 # ─────────────────────────────────────────────
 MARKETS = {
@@ -351,6 +405,44 @@ def init_db():
         notes            TEXT
     )""")
 
+    # ── Auth v2: username / phone identifiers + billing linkage ───────────
+    # New columns on the existing users table. CREATE TABLE IF NOT EXISTS
+    # never adds columns to a table that already exists, so add them
+    # explicitly (Postgres supports ADD COLUMN IF NOT EXISTS — idempotent).
+    c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT")
+    c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_e164 TEXT")
+    c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active'")
+    c.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT")
+    # Case-insensitive unique username; NULLs stay distinct so legacy
+    # email-only accounts (username IS NULL) don't collide.
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username "
+              "ON users (lower(username))")
+    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone "
+              "ON users (phone_e164)")
+
+    # ── Login attempt log (DB-backed lockout — survives dyno restarts) ────
+    c.execute("""CREATE TABLE IF NOT EXISTS login_attempts (
+        id          TEXT PRIMARY KEY,
+        user_id     TEXT,
+        succeeded   BOOLEAN NOT NULL DEFAULT FALSE,
+        ip          TEXT,
+        created_at  TIMESTAMPTZ DEFAULT NOW()
+    )""")
+
+    # ── Saved payment methods (metadata only — never raw card data) ───────
+    # We store Stripe ids + display metadata; card numbers stay in Stripe.
+    c.execute("""CREATE TABLE IF NOT EXISTS payment_methods (
+        id            TEXT PRIMARY KEY,
+        user_id       TEXT NOT NULL,
+        stripe_pm_id  TEXT NOT NULL,
+        brand         TEXT,
+        last4         TEXT,
+        exp_month     INTEGER,
+        exp_year      INTEGER,
+        is_default    BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at    TIMESTAMPTZ DEFAULT NOW()
+    )""")
+
     conn.commit()
     conn.close()
 
@@ -447,51 +539,234 @@ def get_user_config():
     return cfg
 
 
+import re
+
+# Small denylist of the most-abused passwords. Not exhaustive — just blocks
+# the obvious ones without nagging composition rules.
+COMMON_PASSWORDS = {
+    "password", "password1", "password123", "12345678", "123456789",
+    "1234567890", "qwerty123", "qwertyuiop", "111111111", "letmein123",
+    "iloveyou1", "admin1234", "welcome123", "abc12345", "trustno1",
+    "dragon123", "monkey123", "football1", "baseball1", "sunshine1",
+    "princess1", "000000000", "changeme1", "passw0rd",
+}
+
+# One-time hash used to equalise timing when an identifier doesn't exist,
+# so attackers can't distinguish "no such user" from "wrong password".
+_DUMMY_HASH = bcrypt.hashpw(b"timing-equalizer", bcrypt.gensalt()).decode()
+
+LOCKOUT_THRESHOLD = 8       # failed logins ...
+LOCKOUT_WINDOW_MIN = 15     # ... within this many minutes → cooldown
+
+
+def _dummy_verify():
+    try:
+        bcrypt.checkpw(b"x", _DUMMY_HASH.encode())
+    except Exception:
+        pass
+
+
+def _client_ip():
+    xff = request.headers.get("X-Forwarded-For", "")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote_addr or ""
+
+
+def _password_error(pw):
+    if len(pw) < 8:
+        return "Password must be at least 8 characters."
+    if pw.lower() in COMMON_PASSWORDS:
+        return "That password is too common — please choose another."
+    return None
+
+
+def _normalize_email(raw):
+    """→ (normalized_or_None, error_or_None). Blank input is not an error."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None, None
+    if validate_email is not None:
+        try:
+            v = validate_email(raw, check_deliverability=False)
+            return v.normalized.lower(), None
+        except EmailNotValidError:
+            return None, "Please enter a valid email address."
+    if "@" not in raw or "." not in raw.split("@")[-1]:
+        return None, "Please enter a valid email address."
+    return raw.lower(), None
+
+
+def _normalize_phone(raw):
+    """→ (E.164_or_None, error_or_None). Default region GB. Blank is not an error."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None, None
+    if phonenumbers is None:
+        cleaned = re.sub(r"[^\d+]", "", raw)
+        return (cleaned, None) if len(cleaned) >= 7 else (None, "Please enter a valid phone number.")
+    try:
+        num = phonenumbers.parse(raw, "GB")
+        if not phonenumbers.is_valid_number(num):
+            return None, "Please enter a valid phone number."
+        return phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.E164), None
+    except Exception:
+        return None, "Please enter a valid phone number."
+
+
+def _lockout_status(c, user_id):
+    """→ (locked_bool, retry_after_seconds). DB-backed so it survives restarts."""
+    c.execute(
+        "SELECT COUNT(*), "
+        "COALESCE(EXTRACT(EPOCH FROM "
+        "(MAX(created_at) + INTERVAL '%s minutes' - NOW())), 0) "
+        "FROM login_attempts "
+        "WHERE user_id=%s AND succeeded=FALSE "
+        "AND created_at > NOW() - INTERVAL '%s minutes'",
+        (LOCKOUT_WINDOW_MIN, user_id, LOCKOUT_WINDOW_MIN))
+    cnt, retry = c.fetchone()
+    if cnt and cnt >= LOCKOUT_THRESHOLD:
+        return True, max(0, int(retry or 0))
+    return False, 0
+
+
+def _record_attempt(conn, c, user_id, succeeded, ip):
+    c.execute(
+        "INSERT INTO login_attempts (id, user_id, succeeded, ip) "
+        "VALUES (%s,%s,%s,%s)",
+        (str(uuid.uuid4()), user_id, bool(succeeded), ip))
+    conn.commit()
+
+
 @app.route("/api/auth/register", methods=["POST", "OPTIONS"])
+@rate_limit("3 per minute")
 def register():
     data     = request.get_json(force=True) or {}
-    email    = (data.get("email") or "").strip().lower()
+    username = (data.get("username") or "").strip()
     password = data.get("password") or ""
-    name     = (data.get("name") or "").strip() or email.split("@")[0]
-    if not email or len(password) < 6:
-        return jsonify({"error": "Email and password (min 6 chars) required"}), 400
+    name     = (data.get("name") or "").strip() or username
+
+    if len(username) < 3:
+        return jsonify({"error": "Username must be at least 3 characters."}), 400
+    if not re.match(r"^[A-Za-z0-9_.-]+$", username):
+        return jsonify({"error": "Username may only contain letters, numbers, and . _ -"}), 400
+    pw_err = _password_error(password)
+    if pw_err:
+        return jsonify({"error": pw_err}), 400
+
+    email, e_err = _normalize_email(data.get("email"))
+    if e_err:
+        return jsonify({"error": e_err}), 400
+    phone, p_err = _normalize_phone(data.get("phone"))
+    if p_err:
+        return jsonify({"error": p_err}), 400
+    if not email and not phone:
+        return jsonify({"error": "Add an email address or a phone number."}), 400
+
     conn = get_conn(); c = conn.cursor()
-    c.execute("SELECT id FROM users WHERE email=%s", (email,))
+    c.execute("SELECT 1 FROM users WHERE lower(username)=lower(%s)", (username,))
     if c.fetchone():
-        conn.close()
-        return jsonify({"error": "Email already registered"}), 400
+        conn.close(); return jsonify({"error": "That username is taken."}), 400
+    if email:
+        c.execute("SELECT 1 FROM users WHERE email=%s", (email,))
+        if c.fetchone():
+            conn.close(); return jsonify({"error": "That email is already registered."}), 400
+    if phone:
+        c.execute("SELECT 1 FROM users WHERE phone_e164=%s", (phone,))
+        if c.fetchone():
+            conn.close(); return jsonify({"error": "That phone number is already registered."}), 400
+
     user_id = str(uuid.uuid4())
     pw_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
-    c.execute("INSERT INTO users VALUES (%s,%s,%s,%s,%s,%s)",
-              (user_id, email, pw_hash, name, now_str(), json.dumps(DEFAULT_CONFIG)))
+    c.execute(
+        "INSERT INTO users "
+        "(id, email, password_hash, name, created_at, settings, "
+        " username, phone_e164, status) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        (user_id, email, pw_hash, name, now_str(), json.dumps(DEFAULT_CONFIG),
+         username, phone, "active"))
     conn.commit(); conn.close()
-    return jsonify({"token": make_token(user_id, email),
-                    "user": {"id": user_id, "email": email, "name": name}})
+    return jsonify({
+        "token": make_token(user_id, email or phone or username),
+        "user": {"id": user_id, "email": email, "phone": phone,
+                 "username": username, "name": name},
+    })
 
 
 @app.route("/api/auth/login", methods=["POST", "OPTIONS"])
+@rate_limit("5 per minute")
 def login():
-    data     = request.get_json(force=True) or {}
-    email    = (data.get("email") or "").strip().lower()
-    password = data.get("password") or ""
+    data       = request.get_json(force=True) or {}
+    # Accept `identifier` (username / email / phone). Fall back to legacy
+    # `email` field so older clients keep working.
+    identifier = (data.get("identifier") or data.get("email") or "").strip()
+    password   = data.get("password") or ""
+    ip         = _client_ip()
+    GENERIC    = "Invalid credentials"
+    COLS = ("SELECT id, password_hash, name, email, phone_e164, username "
+            "FROM users WHERE ")
+
     conn = get_conn(); c = conn.cursor()
-    c.execute("SELECT id, password_hash, name FROM users WHERE email=%s", (email,))
-    row = c.fetchone(); conn.close()
-    if not row or not bcrypt.checkpw(password.encode(), row[1].encode()):
-        return jsonify({"error": "Invalid credentials"}), 401
-    return jsonify({"token": make_token(row[0], email),
-                    "user": {"id": row[0], "email": email, "name": row[2]}})
+    row = None
+    if identifier:
+        # Resolution order: username → email → phone
+        c.execute(COLS + "lower(username)=lower(%s)", (identifier,))
+        row = c.fetchone()
+        if not row:
+            em, _ = _normalize_email(identifier)
+            if em:
+                c.execute(COLS + "email=%s", (em,)); row = c.fetchone()
+        if not row:
+            ph, _ = _normalize_phone(identifier)
+            if ph:
+                c.execute(COLS + "phone_e164=%s", (ph,)); row = c.fetchone()
+
+    if not row:
+        _dummy_verify()                 # equalise timing for unknown identifier
+        conn.close()
+        return jsonify({"error": GENERIC}), 401
+
+    user_id = row[0]
+    locked, retry = _lockout_status(c, user_id)
+    if locked:
+        conn.close()
+        mins = max(1, (retry + 59) // 60)
+        return jsonify({
+            "error": f"Too many failed attempts. Try again in about {mins} minute(s).",
+            "locked": True, "retry_after": retry,
+        }), 429
+
+    try:
+        ok = bcrypt.checkpw(password.encode(), row[1].encode())
+    except Exception:
+        ok = False
+    _record_attempt(conn, c, user_id, ok, ip)
+    if not ok:
+        conn.close()
+        return jsonify({"error": GENERIC}), 401
+
+    conn.close()
+    email = row[3]
+    return jsonify({
+        "token": make_token(user_id, email or row[5]),
+        "user": {"id": user_id, "email": email, "phone": row[4],
+                 "username": row[5], "name": row[2]},
+    })
 
 
 @app.route("/api/auth/me", methods=["GET"])
 @auth_required
 def me():
     conn = get_conn(); c = conn.cursor()
-    c.execute("SELECT id, email, name, created_at FROM users WHERE id=%s", (g.user_id,))
+    c.execute("SELECT id, email, name, created_at, username, phone_e164, "
+              "stripe_customer_id FROM users WHERE id=%s", (g.user_id,))
     row = c.fetchone(); conn.close()
     if not row:
         return jsonify({"error": "User not found"}), 404
-    return jsonify({"id": row[0], "email": row[1], "name": row[2], "created_at": row[3]})
+    return jsonify({
+        "id": row[0], "email": row[1], "name": row[2], "created_at": row[3],
+        "username": row[4], "phone": row[5], "has_billing": bool(row[6]),
+    })
 
 
 @app.route("/api/auth/refresh", methods=["POST", "GET"])
@@ -499,15 +774,256 @@ def me():
 def refresh_token():
     """Issue a fresh JWT token for an already-authenticated user."""
     conn = get_conn(); c = conn.cursor()
-    c.execute("SELECT id, email, name FROM users WHERE id=%s", (g.user_id,))
+    c.execute("SELECT id, email, name, username, phone_e164 FROM users WHERE id=%s",
+              (g.user_id,))
     row = c.fetchone(); conn.close()
     if not row:
         return jsonify({"error": "User not found"}), 404
-    new_token = make_token(row[0], row[1])
     return jsonify({
-        "token": new_token,
-        "user": {"id": row[0], "email": row[1], "name": row[2]},
+        "token": make_token(row[0], row[1] or row[3]),
+        "user": {"id": row[0], "email": row[1], "name": row[2],
+                 "username": row[3], "phone": row[4]},
     })
+
+
+@app.route("/api/auth/change-password", methods=["POST", "OPTIONS"])
+@auth_required
+@rate_limit("5 per minute")
+def change_password():
+    data     = request.get_json(force=True) or {}
+    current  = data.get("current_password") or ""
+    new_pw   = data.get("new_password") or ""
+    pw_err = _password_error(new_pw)
+    if pw_err:
+        return jsonify({"error": pw_err}), 400
+    conn = get_conn(); c = conn.cursor()
+    c.execute("SELECT password_hash FROM users WHERE id=%s", (g.user_id,))
+    row = c.fetchone()
+    if not row:
+        conn.close(); return jsonify({"error": "User not found"}), 404
+    try:
+        ok = bcrypt.checkpw(current.encode(), row[0].encode())
+    except Exception:
+        ok = False
+    if not ok:
+        conn.close(); return jsonify({"error": "Current password is incorrect."}), 400
+    new_hash = bcrypt.hashpw(new_pw.encode(), bcrypt.gensalt()).decode()
+    c.execute("UPDATE users SET password_hash=%s WHERE id=%s", (new_hash, g.user_id))
+    conn.commit(); conn.close()
+    return jsonify({"ok": True})
+
+
+# ─────────────────────────────────────────────
+# BILLING (Stripe — saved payment methods only)
+# ─────────────────────────────────────────────
+# We never see raw card data: cards are entered in Stripe Elements on the
+# client, and our server only handles Stripe tokens/ids. We persist metadata
+# only (pm id, brand, last4, expiry). This keeps us at SAQ-A PCI scope.
+# NOTE: subscription / charging logic is intentionally NOT built yet — when
+# it is, it slots in alongside these endpoints (create Price/Subscription
+# against the same stripe_customer_id).
+
+def _stripe_ready():
+    """True only when the library is installed AND a secret key is set."""
+    if stripe is None:
+        return False
+    key = os.environ.get("STRIPE_SECRET_KEY")
+    if not key:
+        return False
+    stripe.api_key = key
+    return True
+
+
+def _get_or_create_customer(conn, c, user_id):
+    c.execute("SELECT stripe_customer_id, email, username FROM users WHERE id=%s",
+              (user_id,))
+    row = c.fetchone()
+    if not row:
+        return None
+    cust_id, email, username = row
+    if cust_id:
+        return cust_id
+    cust = stripe.Customer.create(
+        email=email or None, name=username or None,
+        metadata={"user_id": user_id})
+    c.execute("UPDATE users SET stripe_customer_id=%s WHERE id=%s", (cust.id, user_id))
+    conn.commit()
+    return cust.id
+
+
+@app.route("/api/billing/setup-intent", methods=["POST", "OPTIONS"])
+@auth_required
+def billing_setup_intent():
+    if not _stripe_ready():
+        return jsonify({"error": "Billing is not configured yet."}), 503
+    conn = get_conn(); c = conn.cursor()
+    try:
+        cust = _get_or_create_customer(conn, c, g.user_id)
+        si = stripe.SetupIntent.create(customer=cust, payment_method_types=["card"])
+    finally:
+        conn.close()
+    return jsonify({"client_secret": si.client_secret})
+
+
+@app.route("/api/billing/payment-methods/confirm", methods=["POST", "OPTIONS"])
+@auth_required
+def billing_confirm_pm():
+    if not _stripe_ready():
+        return jsonify({"error": "Billing is not configured yet."}), 503
+    pm_id = (request.get_json(force=True) or {}).get("pm_id")
+    if not pm_id:
+        return jsonify({"error": "pm_id required"}), 400
+    conn = get_conn(); c = conn.cursor()
+    try:
+        cust = _get_or_create_customer(conn, c, g.user_id)
+        pm = stripe.PaymentMethod.retrieve(pm_id)
+        if pm.get("customer") != cust:
+            stripe.PaymentMethod.attach(pm_id, customer=cust)
+            pm = stripe.PaymentMethod.retrieve(pm_id)
+        card = pm.get("card") or {}
+        # already stored? idempotent no-op
+        c.execute("SELECT 1 FROM payment_methods WHERE user_id=%s AND stripe_pm_id=%s",
+                  (g.user_id, pm_id))
+        if c.fetchone():
+            return jsonify({"ok": True, "duplicate": True})
+        c.execute("SELECT COUNT(*) FROM payment_methods WHERE user_id=%s", (g.user_id,))
+        is_first = c.fetchone()[0] == 0
+        if is_first:
+            stripe.Customer.modify(
+                cust, invoice_settings={"default_payment_method": pm_id})
+        c.execute(
+            "INSERT INTO payment_methods "
+            "(id, user_id, stripe_pm_id, brand, last4, exp_month, exp_year, is_default) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            (str(uuid.uuid4()), g.user_id, pm_id, card.get("brand"),
+             card.get("last4"), card.get("exp_month"), card.get("exp_year"), is_first))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/billing/payment-methods", methods=["GET"])
+@auth_required
+def billing_list_pm():
+    # Reads stored metadata only — works even before Stripe keys are set.
+    conn = get_conn(); c = conn.cursor()
+    c.execute("SELECT id, brand, last4, exp_month, exp_year, is_default "
+              "FROM payment_methods WHERE user_id=%s "
+              "ORDER BY is_default DESC, created_at DESC", (g.user_id,))
+    rows = c.fetchall(); conn.close()
+    return jsonify({"payment_methods": [
+        {"id": r[0], "brand": r[1], "last4": r[2], "exp_month": r[3],
+         "exp_year": r[4], "is_default": r[5]} for r in rows]})
+
+
+@app.route("/api/billing/payment-methods/<pm_row_id>/default",
+           methods=["POST", "OPTIONS"])
+@auth_required
+def billing_set_default(pm_row_id):
+    conn = get_conn(); c = conn.cursor()
+    try:
+        c.execute("SELECT stripe_pm_id FROM payment_methods WHERE id=%s AND user_id=%s",
+                  (pm_row_id, g.user_id))
+        row = c.fetchone()
+        if not row:
+            return jsonify({"error": "Not found"}), 404
+        c.execute("UPDATE payment_methods SET is_default=FALSE WHERE user_id=%s",
+                  (g.user_id,))
+        c.execute("UPDATE payment_methods SET is_default=TRUE WHERE id=%s", (pm_row_id,))
+        if _stripe_ready():
+            try:
+                c.execute("SELECT stripe_customer_id FROM users WHERE id=%s", (g.user_id,))
+                cust = c.fetchone()[0]
+                if cust:
+                    stripe.Customer.modify(
+                        cust, invoice_settings={"default_payment_method": row[0]})
+            except Exception:
+                pass
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/billing/payment-methods/<pm_row_id>", methods=["DELETE", "OPTIONS"])
+@auth_required
+def billing_delete_pm(pm_row_id):
+    conn = get_conn(); c = conn.cursor()
+    try:
+        c.execute("SELECT stripe_pm_id, is_default FROM payment_methods "
+                  "WHERE id=%s AND user_id=%s", (pm_row_id, g.user_id))
+        row = c.fetchone()
+        if not row:
+            return jsonify({"error": "Not found"}), 404
+        stripe_pm_id, was_default = row
+        if _stripe_ready():
+            try:
+                stripe.PaymentMethod.detach(stripe_pm_id)
+            except Exception:
+                pass  # already detached / unknown — deletion is still fine
+        c.execute("DELETE FROM payment_methods WHERE id=%s AND user_id=%s",
+                  (pm_row_id, g.user_id))
+        if was_default:
+            # promote the next-oldest method to default
+            c.execute("SELECT id, stripe_pm_id FROM payment_methods "
+                      "WHERE user_id=%s ORDER BY created_at ASC LIMIT 1", (g.user_id,))
+            nxt = c.fetchone()
+            if nxt:
+                c.execute("UPDATE payment_methods SET is_default=TRUE WHERE id=%s",
+                          (nxt[0],))
+                if _stripe_ready():
+                    try:
+                        c.execute("SELECT stripe_customer_id FROM users WHERE id=%s",
+                                  (g.user_id,))
+                        cust = c.fetchone()[0]
+                        if cust:
+                            stripe.Customer.modify(
+                                cust,
+                                invoice_settings={"default_payment_method": nxt[1]})
+                    except Exception:
+                        pass
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/billing/webhook", methods=["POST"])
+def billing_webhook():
+    """Stripe webhook. Signature-verified; unsigned/forged calls are rejected.
+    Idempotent — replays are harmless."""
+    secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
+    if stripe is None or not secret:
+        return jsonify({"error": "not configured"}), 503
+    payload = request.get_data()
+    sig = request.headers.get("Stripe-Signature", "")
+    try:
+        event = stripe.Webhook.construct_event(payload, sig, secret)
+    except Exception:
+        return jsonify({"error": "invalid signature"}), 400
+
+    etype = event.get("type")
+    obj = (event.get("data") or {}).get("object") or {}
+    conn = get_conn(); c = conn.cursor()
+    try:
+        if etype == "payment_method.detached":
+            pm_id = obj.get("id")
+            if pm_id:
+                c.execute("DELETE FROM payment_methods WHERE stripe_pm_id=%s", (pm_id,))
+        elif etype == "customer.deleted":
+            cust_id = obj.get("id")
+            if cust_id:
+                c.execute("SELECT id FROM users WHERE stripe_customer_id=%s", (cust_id,))
+                u = c.fetchone()
+                if u:
+                    c.execute("DELETE FROM payment_methods WHERE user_id=%s", (u[0],))
+                    c.execute("UPDATE users SET stripe_customer_id=NULL WHERE id=%s",
+                              (u[0],))
+        conn.commit()
+    finally:
+        conn.close()
+    return jsonify({"received": True})
 
 
 # ─────────────────────────────────────────────
