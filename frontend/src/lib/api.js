@@ -1,18 +1,5 @@
-/**
- * src/lib/api.js — NexusBot
- * CRA / craco compatible. No import.meta (Vite-only).
- * Set REACT_APP_API_URL in Vercel/Render env vars.
- * Example: REACT_APP_API_URL=https://your-flask.onrender.com
- *
- * Auto-logout on 401: dispatches "auth:expired" event so AuthProvider
- * can clear state and redirect to login.
- */
 export const API_BASE = process.env.REACT_APP_API_URL || "";
 
-/**
- * Fetch wrapper — attaches auth token, reads body ONCE, throws on error.
- * Returns parsed JSON. Never returns a Response object.
- */
 export async function apiFetch(path, options = {}) {
   const token = localStorage.getItem("token");
   const headers = {
@@ -46,14 +33,16 @@ export async function apiFetch(path, options = {}) {
   }
 
   if (!response.ok) {
-    // On 401 — token expired or invalid: clear session and signal logout
-    if (response.status === 401) {
-      localStorage.removeItem("token");
-      localStorage.removeItem("ate_user");
-      window.dispatchEvent(new Event("auth:expired"));
-      throw new Error("Session expired — please log in again");
-    }
     throw new Error((data && (data.error || data.message)) || "HTTP " + response.status);
   }
   return data;
 }
+
+// axios-style default export — used by Dashboard (.get / .post)
+// Paths are relative to /api (e.g. api.get('/signals') → /api/signals)
+const api = {
+  get:  (path)       => apiFetch("/api" + path).then(data => ({ data })),
+  post: (path, body) => apiFetch("/api" + path, { method: "POST", body: JSON.stringify(body) }).then(data => ({ data })),
+};
+
+export default api;
